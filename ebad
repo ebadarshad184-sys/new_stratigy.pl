@@ -1,0 +1,249 @@
+"""
+Institutional Signal Bot - GitHub Actions Version
+====================================================
+Same strategy logic as before (EMA 9/20, CMF institutional flow,
+Divergence filter, Confirmation candle) but designed to run ONCE per
+execution (GitHub Actions calls this every few minutes on a schedule),
+and remembers which candles it already alerted on using a small state
+file (state.json) that gets committed back to the repo.
+
+This runs entirely on GitHub's free servers - your own PC/phone does
+not need to be on at all.
+"""
+
+import requests
+import pandas as pd
+import numpy as np
+import json
+import os
+
+# ==========================================
+# 1. CONFIG
+# ==========================================
+TELEGRAM_TOKEN   = os.environ.get("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+
+SYMBOLS_TO_WATCH = [
+    ("BTCUSDT", "15m"),
+    ("ETHUSDT", "15m"),
+]
+
+STATE_FILE = "state.json"
+
+# ==========================================
+# 2. STRATEGY SETTINGS (same as before)
+# ==========================================
+USE_HTF_FILTER    = False
+HTF_TIMEFRAME     = "1h"
+
+USE_CMF_FILTER    = True
+USE_DIV_FILTER    = True
+REQUIRE_WHALE_VOL = False
+USE_CONFIRMATION  = True
+
+MIN_BODY_RATIO    = 0.30
+INST_CMF_LEN      = 20
+CMF_SMOOTH_LEN    = 5
+DIV_LOOKBACK      = 10
+
+EMA_FAST_LEN      = 9
+EMA_SLOW_LEN      = 20
+
+VOL_EMA_LENGTH    = 20
+MIN_REL_VOL       = 1.3
+WHALE_REL_VOL     = 2.0
+
+ATR_LENGTH        = 14
+ATR_BUFFER_MULT   = 0.2
+
+# ==========================================
+# 3. STATE (remembers last alerted candle per symbol/timeframe)
+# ==========================================
+def load_state():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r") as f:
+            return json.load(f)
+    return {}
+
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+
+# ==========================================
+# 4. DATA FETCHING (Binance public API, no key needed)
+# ==========================================
+def fetch_klines(symbol, interval, limit=200):
+    url = "https://api.binance.com/api/v3/klines"
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    resp = requests.get(url, params=params, timeout=15)
+    resp.raise_for_status()
+    data = resp.json()
+    df = pd.DataFrame(data, columns=[
+        "open_time", "open", "high", "low", "close", "volume",
+        "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore"
+    ])
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = df[col].astype(float)
+    df["close_time"] = pd.to_datetime(df["close_time"], unit="ms")
+    return df
+
+# ==========================================
+# 5. STRATEGY LOGIC (identical to the Pine Script v3 institutional model)
+# ==========================================
+def compute_signals(df, htf_df=None):
+    close, open_, high, low, volume = df["close"], df["open"], df["high"], df["low"], df["volume"]
+
+    ema_fast = close.ewm(span=EMA_FAST_LEN, adjust=False).mean()
+    ema_slow = close.ewm(span=EMA_SLOW_LEN, adjust=False).mean()
+
+    vol_ema = volume.ewm(span=VOL_EMA_LENGTH, adjust=False).mean()
+    rel_vol = (volume / vol_ema.replace(0, np.nan)).fillna(1.0)
+    is_high_vol  = rel_vol >= MIN_REL_VOL
+    is_whale_vol = rel_vol >= WHALE_REL_VOL
+
+    tr_range = (high - low).replace(0, 1)
+    mfv = ((close - low) - (high - close)) / tr_range * volume
+    cmf_raw = mfv.rolling(INST_CMF_LEN).sum() / volume.rolling(INST_CMF_LEN).sum()
+    cmf = cmf_raw.ewm(span=CMF_SMOOTH_LEN, adjust=False).mean()
+
+    is_accum = cmf > 0
+    is_distrib = cmf < 0
+    pass_cmf_long  = is_accum if USE_CMF_FILTER else pd.Series(True, index=df.index)
+    pass_cmf_short = is_distrib if USE_CMF_FILTER else pd.Series(True, index=df.index)
+
+    bearish_div = (close > close.shift(DIV_LOOKBACK)) & (cmf < cmf.shift(DIV_LOOKBACK)) & (cmf < cmf.shift(1))
+    bullish_div = (close < close.shift(DIV_LOOKBACK)) & (cmf > cmf.shift(DIV_LOOKBACK)) & (cmf > cmf.shift(1))
+    pass_div_long  = ~bearish_div if USE_DIV_FILTER else pd.Series(True, index=df.index)
+    pass_div_short = ~bullish_div if USE_DIV_FILTER else pd.Series(True, index=df.index)
+
+    if USE_HTF_FILTER and htf_df is not None:
+        htf_ema = htf_df["close"].ewm(span=EMA_SLOW_LEN, adjust=False).mean()
+        htf_bullish_last = htf_df["close"].iloc[-1] >= htf_ema.iloc[-1]
+        pass_htf_long  = pd.Series(htf_bullish_last, index=df.index)
+        pass_htf_short = pd.Series(not htf_bullish_last, index=df.index)
+    else:
+        pass_htf_long  = pd.Series(True, index=df.index)
+        pass_htf_short = pd.Series(True, index=df.index)
+
+    candle_range = (high - low)
+    body_size = (close - open_).abs()
+    is_solid_body = (candle_range > 0) & ((body_size / candle_range.replace(0, np.nan)) >= MIN_BODY_RATIO)
+    is_solid_body = is_solid_body.fillna(False)
+
+    is_bull_candle = close > open_
+    is_bear_candle = close < open_
+    ema_align_long  = ema_fast > ema_slow
+    ema_align_short = ema_fast < ema_slow
+
+    break_long  = is_bull_candle & (open_ < ema_slow) & (close > ema_fast) & (close > ema_slow) & (close > high.shift(1))
+    break_short = is_bear_candle & (open_ > ema_slow) & (close < ema_fast) & (close < ema_slow) & (close < low.shift(1))
+
+    vol_break = is_high_vol & (is_whale_vol if REQUIRE_WHALE_VOL else True)
+
+    setup_long  = break_long  & ema_align_long  & vol_break & is_solid_body & pass_cmf_long  & pass_htf_long  & pass_div_long
+    setup_short = break_short & ema_align_short & vol_break & is_solid_body & pass_cmf_short & pass_htf_short & pass_div_short
+
+    if USE_CONFIRMATION:
+        confirm_long  = setup_long.shift(1).fillna(False) & (close > high.shift(1)) & (close > open_)
+        confirm_short = setup_short.shift(1).fillna(False) & (close < low.shift(1)) & (close < open_)
+    else:
+        confirm_long  = setup_long
+        confirm_short = setup_short
+
+    prev_close = close.shift(1)
+    tr = pd.concat([
+        (high - low),
+        (high - prev_close).abs(),
+        (low - prev_close).abs()
+    ], axis=1).max(axis=1)
+    atr = tr.ewm(span=ATR_LENGTH, adjust=False).mean()
+    step = atr * 0.4
+
+    inst_score_long  = is_accum.astype(int) + is_high_vol.astype(int) + is_whale_vol.astype(int)
+    inst_score_short = is_distrib.astype(int) + is_high_vol.astype(int) + is_whale_vol.astype(int)
+
+    df_out = df.copy()
+    df_out["confirm_long"] = confirm_long
+    df_out["confirm_short"] = confirm_short
+    df_out["atr"] = atr
+    df_out["step"] = step
+    df_out["rel_vol"] = rel_vol
+    df_out["inst_score_long"] = inst_score_long
+    df_out["inst_score_short"] = inst_score_short
+    return df_out
+
+# ==========================================
+# 6. TELEGRAM
+# ==========================================
+def send_telegram(message):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[WARN] Telegram secrets not set. Message would have been:\n", message)
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    resp = requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": message}, timeout=15)
+    if resp.status_code != 200:
+        print(f"[ERROR] Telegram failed: {resp.text}")
+
+def stars(score):
+    return {3: "\u2605\u2605\u2605", 2: "\u2605\u2605\u2606", 1: "\u2605\u2606\u2606"}.get(score, "\u2606\u2606\u2606")
+
+# ==========================================
+# 7. MAIN (runs ONCE per invocation)
+# ==========================================
+def main():
+    state = load_state()
+
+    for symbol, tf in SYMBOLS_TO_WATCH:
+        try:
+            df = fetch_klines(symbol, tf, limit=200)
+            htf_df = fetch_klines(symbol, HTF_TIMEFRAME, limit=100) if USE_HTF_FILTER else None
+
+            closed_df = df.iloc[:-1]  # exclude the still-forming candle
+            sig_df = compute_signals(closed_df, htf_df)
+            last_row = sig_df.iloc[-1]
+            key = f"{symbol}_{tf}"
+            candle_time = str(last_row["close_time"])
+
+            if state.get(key) == candle_time:
+                print(f"{symbol} {tf}: already checked this candle, skipping")
+                continue
+            state[key] = candle_time
+
+            if last_row["confirm_long"]:
+                setup_low = closed_df["low"].iloc[-2]
+                sl = (setup_low - last_row["step"]) - (last_row["atr"] * ATR_BUFFER_MULT)
+                tp = last_row["close"] + (4 * last_row["step"])
+                msg = (f"\U0001F7E2 LONG SIGNAL - {symbol} ({tf})\n"
+                       f"Time: {candle_time}\n"
+                       f"Close: {last_row['close']:.4f}\n"
+                       f"SL: {sl:.4f}\n"
+                       f"TP: {tp:.4f}\n"
+                       f"Inst Score: {stars(int(last_row['inst_score_long']))}\n"
+                       f"Rel Vol: {last_row['rel_vol']:.2f}x")
+                print(msg)
+                send_telegram(msg)
+
+            if last_row["confirm_short"]:
+                setup_high = closed_df["high"].iloc[-2]
+                sl = (setup_high + last_row["step"]) + (last_row["atr"] * ATR_BUFFER_MULT)
+                tp = last_row["close"] - (4 * last_row["step"])
+                msg = (f"\U0001F534 SHORT SIGNAL - {symbol} ({tf})\n"
+                       f"Time: {candle_time}\n"
+                       f"Close: {last_row['close']:.4f}\n"
+                       f"SL: {sl:.4f}\n"
+                       f"TP: {tp:.4f}\n"
+                       f"Inst Score: {stars(int(last_row['inst_score_short']))}\n"
+                       f"Rel Vol: {last_row['rel_vol']:.2f}x")
+                print(msg)
+                send_telegram(msg)
+
+            if not last_row["confirm_long"] and not last_row["confirm_short"]:
+                print(f"{symbol} {tf}: no signal this candle ({candle_time})")
+
+        except Exception as e:
+            print(f"[ERROR] {symbol} {tf}: {e}")
+
+    save_state(state)
+
+if __name__ == "__main__":
+    main()
